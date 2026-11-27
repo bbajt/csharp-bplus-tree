@@ -837,34 +837,57 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
             // Root, record count, and first-leaf pointer are all unchanged on an overwrite.
             if (!_coordinator.HasActiveSnapshots)
             {
-                using var writeLatch = _latches.AcquireWriteLatch(leafId);
-                var leafFrame = _pageManager.FetchPage(leafId);
-                var leafNode  = _nodeSerializer.AsLeaf(leafFrame);
-
-                if (newIsOverflow)
                 {
-                    // Cases: inline→overflow  AND  overflow→overflow
-                    byte[] vBytes = new byte[newVs];
-                    _nodeSerializer.ValueSerializer.Serialize(newValue, vBytes);
-                    _pageManager.AllocateOverflowChain(vBytes, out uint firstPageId, out _, txId: 0);
-                    leafNode.WriteOverflowPointer(key, firstPageId, newVs);
+                    using var writeLatch = _latches.AcquireWriteLatch(leafId);
+                    var leafFrame = _pageManager.FetchPage(leafId);
+                    var leafNode  = _nodeSerializer.AsLeaf(leafFrame);
+
+                    if (newIsOverflow)
+                    {
+                        // Cases: inline→overflow  AND  overflow→overflow
+                        byte[] vBytes = new byte[newVs];
+                        _nodeSerializer.ValueSerializer.Serialize(newValue, vBytes);
+                        _pageManager.AllocateOverflowChain(vBytes, out uint firstPageId, out _, txId: 0);
+                        leafNode.WriteOverflowPointer(key, firstPageId, newVs);
+                    }
+                    else
+                    {
+                        // Cases: inline→inline  AND  overflow→inline
+                        // TryInsert handles the overflow→inline transition correctly after the
+                        // flags fix: it detects existingIsOverflow, removes the old slot, and
+                        // re-inserts a fresh inline slot with flags=0.
+                        // M18-B: TryInsert returns false (no mutation) when a size-changing
+                        // update lacks free space on a fragmented leaf. Defragment and retry;
+                        // if still full, release the latch and fall back to Insert (below).
+                        bool inserted = leafNode.TryInsert(key, newValue);
+                        if (!inserted && _pageManager.Wal != null && PageRewriter.FragmentedBytes(leafFrame) > 0)
+                        {
+                            PageRewriter.Defragment(leafFrame, _pageManager.Wal, transactionId: 0);
+                            inserted = leafNode.TryInsert(key, newValue);
+                        }
+                        if (!inserted)
+                        {
+                            _pageManager.Unpin(leafId);
+                            goto InsertFallback;
+                        }
+                    }
+
+                    _pageManager.MarkDirtyAndUnpin(leafId);   // appends UpdatePage WAL record
+
+                    // Free old overflow chain AFTER leaf is WAL-logged (leaf no longer refs old chain).
+                    if (oldIsOverflow)
+                        _pageManager.FreeOverflowChain(oldOverflowFirstPageId);
+
+                    if (_deltaMap != null) _deltaMap[key] = (DeltaOp.Insert, newValue);
+                    return true;
                 }
-                else
-                {
-                    // Cases: inline→inline  AND  overflow→inline
-                    // TryInsert handles the overflow→inline transition correctly after the
-                    // flags fix: it detects existingIsOverflow, removes the old slot, and
-                    // re-inserts a fresh inline slot with flags=0.
-                    leafNode.TryInsert(key, newValue);
-                }
 
-                _pageManager.MarkDirtyAndUnpin(leafId);   // appends UpdatePage WAL record
-
-                // Free old overflow chain AFTER leaf is WAL-logged (leaf no longer refs old chain).
-                if (oldIsOverflow)
-                    _pageManager.FreeOverflowChain(oldOverflowFirstPageId);
-
-                if (_deltaMap != null) _deltaMap[key] = (DeltaOp.Insert, newValue);
+                // M18-B: leaf still full after defragment. The key still holds its old value.
+                // Insert re-enters the (reentrant) writer + transaction locks, takes the
+                // keyExists split path, frees/retires any old overflow chain, and updates
+                // _deltaMap. newValue is passed through so the updater runs only once.
+                InsertFallback:
+                Insert(key, newValue);
                 return true;
             }
 
@@ -876,8 +899,13 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
             var (shadowLeaf, shadowRootId) =
                 CopyWritePathAndAllocShadows(path, pathLen, leafId, oldPageIds, _shadowAncIds);
 
+            // M18-B: repair leaf chain (was missing — Scan lost every leaf right of the
+            // left sibling after a CoW Update on a non-leftmost leaf).
+            FixLeftSiblingNextPointer(path, pathLen, _shadowAncIds, shadowLeaf.PageId);
+
             // Modify shadow leaf: overwrite existing key's value (overflow-aware).
             var shadowLeafNode = _nodeSerializer.AsLeaf(shadowLeaf);
+            bool needsSplit = false;
             if (newIsOverflow)
             {
                 byte[] vBytes = new byte[newVs];
@@ -887,7 +915,15 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
             }
             else
             {
-                shadowLeafNode.TryInsert(key, newValue);
+                // M18-B: same as the in-place path — defragment and retry; if still full,
+                // install this (unchanged-content) shadow path and split via Insert below.
+                bool inserted = shadowLeafNode.TryInsert(key, newValue);
+                if (!inserted && _pageManager.Wal != null && PageRewriter.FragmentedBytes(shadowLeaf) > 0)
+                {
+                    PageRewriter.Defragment(shadowLeaf, _pageManager.Wal, transactionId: 0);
+                    inserted = shadowLeafNode.TryInsert(key, newValue);
+                }
+                needsSplit = !inserted;
             }
             _pageManager.MarkDirtyAndUnpin(shadowLeaf.PageId);
 
@@ -898,9 +934,18 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
             _metadata.Flush();
 
             // ── Phase 4: retire all old path pages ────────────────────────────────
+            // M18-B: on needsSplit the key still references the old overflow chain, so it is
+            // NOT retired here — the Insert fallback below retires it.
             // Retire old overflow chain BEFORE retiring pages (both go to epoch-retirement).
-            if (oldIsOverflow) RetireOverflowChain(oldOverflowFirstPageId, _coordinator.RetirePage, writeWalRecord: true);
+            if (oldIsOverflow && !needsSplit) RetireOverflowChain(oldOverflowFirstPageId, _coordinator.RetirePage, writeWalRecord: true);
             _coordinator.RetirePages(oldPageIds, pathLen + 1);
+
+            // ── Phase 5 (M18-B): shadow leaf still full — split via reentrant Insert ──
+            if (needsSplit)
+            {
+                Insert(key, newValue);
+                return true;
+            }
 
             if (_deltaMap != null) _deltaMap[key] = (DeltaOp.Insert, newValue);
             return true;
@@ -2162,7 +2207,20 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
                 }
                 else
                 {
-                    shadowLeafNode.TryInsert(key, value);
+                    // M18-A: same bug class as M139 P3 (auto-commit Insert). A size-changing
+                    // upsert on a leaf full of orphaned cells makes TryInsert return false
+                    // without mutation; ignoring it silently dropped the write. Defragment
+                    // and retry; if still full, escalate to the split path.
+                    if (!shadowLeafNode.TryInsert(key, value))
+                    {
+                        bool inserted = false;
+                        if (PageRewriter.FragmentedBytes(shadowLeaf) > 0)
+                        {
+                            PageRewriter.Defragment(shadowLeaf, _pageManager.Wal!, tx.TransactionId);
+                            inserted = shadowLeafNode.TryInsert(key, value);
+                        }
+                        if (!inserted) goto SplitPath;
+                    }
                 }
                 _pageManager.MarkDirtyAndUnpin(shadowLeaf.PageId);
                 tx.UpdateTxRoot(shadowRootId, tx.TxTreeHeight);
@@ -2171,7 +2229,9 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
                 return;
             }
 
-            // Shadow leaf is full (new key) — split in shadow context.
+            // Shadow leaf is full (new key, or M18-A: size-changing upsert still full after
+            // defragment) — split in shadow context.
+            SplitPath:
             _pageManager.Unpin(shadowLeaf.PageId); // Splitter will FetchPage it
 
             PathBuffer shadowPathBuf = default;
@@ -2207,7 +2267,21 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
                         }
                         else
                         {
-                            insertLeaf.TryInsert(key, value);
+                            // M18-A: never ignore TryInsert's result. After a fresh split there
+                            // should be room; defragment + retry, then fail loudly rather than
+                            // silently lose the write.
+                            if (!insertLeaf.TryInsert(key, value))
+                            {
+                                if (PageRewriter.FragmentedBytes(insertFrame) > 0)
+                                    PageRewriter.Defragment(insertFrame, _pageManager.Wal!, tx.TransactionId);
+                                if (!insertLeaf.TryInsert(key, value))
+                                {
+                                    _pageManager.Unpin(insertId);
+                                    throw new InvalidOperationException(
+                                        "TreeEngine.InsertInTransaction split re-traversal: TryInsert failed after split and defragment. " +
+                                        "Splitter.SplitLeaf must produce a leaf with sufficient room for the entry.");
+                                }
+                            }
                         }
                         _pageManager.MarkDirtyAndUnpin(insertId);
                         break;
@@ -2221,7 +2295,8 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
                     }
                 }
 
-                _metadata.IncrementRecordCount();
+                if (!keyExists) _metadata.IncrementRecordCount();
+                if (oldIsOverflow) RetireOverflowChain(oldOverflowFirstPageId, tx.TrackObsoleteOverflowPage);
             }
     }
 
@@ -2489,8 +2564,13 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
         var (shadowLeaf, shadowRootId) =
             CopyWritePathAndAllocShadows(path, pathLen, leafId, oldPageIds, shadowAncestorIds, tx.TransactionId, owned);
 
+        // M18-B: repair leaf chain (was missing — Scan lost every leaf right of the
+        // left sibling after a TryUpdate on a non-leftmost leaf).
+        FixLeftSiblingNextPointer(path, pathLen, shadowAncestorIds, shadowLeaf.PageId);
+
         // Phase 3: Overwrite value in shadow leaf.
         var shadowLeafNode = _nodeSerializer.AsLeaf(shadowLeaf);
+        bool needsSplit = false;
         if (newIsOverflow)
         {
             byte[] vBytes = new byte[newVs];
@@ -2502,7 +2582,22 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
         }
         else
         {
-            shadowLeafNode.TryInsert(key, newValue);   // handles overflow→inline via flags fix
+            // handles overflow→inline via flags fix.
+            // M18-A: a size-changing update on a leaf full of orphaned cells makes TryInsert
+            // return false without mutation; ignoring it silently dropped the write.
+            // Defragment and retry; if still full, split (Phase 5 below).
+            if (!shadowLeafNode.TryInsert(key, newValue))
+            {
+                if (PageRewriter.FragmentedBytes(shadowLeaf) > 0)
+                {
+                    PageRewriter.Defragment(shadowLeaf, _pageManager.Wal!, tx.TransactionId);
+                    needsSplit = !shadowLeafNode.TryInsert(key, newValue);
+                }
+                else
+                {
+                    needsSplit = true;
+                }
+            }
         }
         _pageManager.MarkDirtyAndUnpin(shadowLeaf.PageId);
 
@@ -2520,6 +2615,16 @@ internal sealed class TreeEngine<TKey, TValue> : IDisposable
             tx.TrackObsoletePage(oldPageIds[pathLen]);
         if (leafId == tx.TxFirstLeafId(_metadata.FirstLeafPageId))
             tx.TrackFirstLeafChange(shadowLeaf.PageId);
+
+        // Phase 5 (M18-A): shadow leaf still full after defragment. The shadow path is now
+        // installed and tracked, and the key still holds its old value (TryInsert does not
+        // mutate on failure). InsertInTransaction re-traverses the shadow tree, takes the
+        // keyExists split path, and retires any old overflow chain itself.
+        if (needsSplit)
+        {
+            InsertInTransaction(key, newValue, tx);
+            return true;
+        }
 
         // Retire old overflow chain after shadow leaf is updated (WAL ordering correct).
         if (oldIsOverflow)

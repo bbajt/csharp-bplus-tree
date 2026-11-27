@@ -8,7 +8,7 @@ and concurrent multi-writer support.
 [![NuGet Downloads](https://img.shields.io/nuget/dt/ByTech.BPlusTree.Core.svg?color=blue)](https://www.nuget.org/packages/ByTech.BPlusTree.Core)
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4)](#)
 [![C%23](https://img.shields.io/badge/C%23-13-239120)](#)
-[![Tests](https://img.shields.io/badge/tests-686-brightgreen)](#)
+[![Tests](https://img.shields.io/badge/tests-697-brightgreen)](#)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **The only .NET library combining a disk-based B+ tree with WAL-based durability, ACID transactions, and snapshot isolation.**
